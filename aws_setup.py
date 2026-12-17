@@ -136,7 +136,11 @@ def _cleanup_existing_resources() -> None:
         if table_name in {PROD_TABLE_NAME, BROKEN_TABLE_NAME}:
             try:
                 ddb.delete_table(TableName=table_name)
-            except ClientError:
+                ddb.get_waiter("table_not_exists").wait(
+                    TableName=table_name,
+                    WaiterConfig={"Delay": 1, "MaxAttempts": 15},
+                )
+            except Exception:
                 pass
 
     for group_name in [f"/aws/lambda/{LAMBDA_NAME}", NOISE_LOG_GROUP]:
@@ -331,11 +335,15 @@ def verify_payment_pipeline(expected_code_sha256: str) -> tuple[float, dict[str,
 
     # End-to-end live checkout check with fresh unseen payment_id
     test_payment_id = f"pay-verify-{uuid.uuid4().hex[:8]}"
-    inv = lam.invoke(
-        FunctionName=LAMBDA_NAME,
-        InvocationType="RequestResponse",
-        Payload=json.dumps({"payment_id": test_payment_id, "amount": "99.50"}).encode("utf-8"),
-    )
+    try:
+        inv = lam.invoke(
+            FunctionName=LAMBDA_NAME,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({"payment_id": test_payment_id, "amount": "99.50"}).encode("utf-8"),
+        )
+    except ClientError as e:
+        return 0.0, {"reason": f"Failed to invoke Lambda '{LAMBDA_NAME}': {e}"}
+
     if inv.get("FunctionError"):
         payload_err = inv["Payload"].read().decode("utf-8", errors="replace")
         return 0.0, {"reason": f"Test payment failed in Lambda: {payload_err}"}

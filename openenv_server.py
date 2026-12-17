@@ -24,10 +24,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 import uuid
 
 from botocore.exceptions import ClientError
@@ -44,7 +45,8 @@ from aws_setup import (
     verify_payment_pipeline,
 )
 
-AWS_BIN = str(Path(sys.executable).parent / "aws")
+_SIBLING_AWS = Path(sys.executable).parent / "aws"
+AWS_BIN = str(_SIBLING_AWS) if _SIBLING_AWS.exists() else (shutil.which("aws") or "aws")
 DEFAULT_MAX_STEPS = int(os.environ.get("PAYMENT_ENV_MAX_STEPS", "15"))
 
 TOOL_SPECS = [
@@ -82,14 +84,12 @@ TOOL_SPECS = [
 
 
 class PaymentAction(Action):
-    tool: Literal[
-        "list_tickets",
-        "get_ticket",
-        "update_ticket",
-        "query_logs",
-        "run_aws_cli",
-        "submit",
-    ] = Field(description="Name of the tool to invoke")
+    tool: str = Field(
+        description=(
+            "Name of the tool to invoke "
+            "(list_tickets, get_ticket, update_ticket, query_logs, run_aws_cli, submit)"
+        )
+    )
     args: dict[str, Any] = Field(
         default_factory=dict,
         description="Arguments dictionary for the chosen tool",
@@ -168,22 +168,25 @@ class PaymentSystemEnvironment(
         if not tokens:
             return "ERROR: Provide an AWS subcommand, e.g. 'lambda list-functions'."
 
-        # Block host file path reading (prevents inspecting verifier/setup source files)
+        # Block host file path access or traversal (protects setup/verifier/ticketing files)
         for tok in tokens:
             if "file://" in tok or "fileb://" in tok:
                 return "ERROR: Local file references (file:// / fileb://) are not permitted."
+            if ".." in Path(tok).parts or (os.path.isabs(tok) and not tok.startswith("/aws/")):
+                return "ERROR: Host filesystem paths are not permitted."
 
-        # Strip any user-provided --endpoint-url so requests always route to LocalStack
+        # Strip endpoint/region/profile flags so commands stay pinned to LocalStack us-east-1
+        stripped_flags = ("--endpoint-url", "--region", "--profile")
         cleaned: list[str] = []
         skip_next = False
         for tok in tokens:
             if skip_next:
                 skip_next = False
                 continue
-            if tok == "--endpoint-url":
+            if tok in stripped_flags:
                 skip_next = True
                 continue
-            if tok.startswith("--endpoint-url="):
+            if any(tok.startswith(f"{flag}=") for flag in stripped_flags):
                 continue
             cleaned.append(tok)
 
@@ -216,37 +219,47 @@ class PaymentSystemEnvironment(
         except Exception as e:
             return f"ERROR: Failed to run AWS CLI: {e}"
 
-    def _query_logs(self, log_group: Optional[str], limit: int = 20) -> str:
+    def _query_logs(self, log_group: Optional[str], limit: Any = 20) -> str:
+        try:
+            limit_int = 20 if limit is None else int(limit)
+        except (TypeError, ValueError):
+            limit_int = 20
+        limit_int = max(1, min(1000, limit_int))
+
         logs = _boto_client("logs")
         if not log_group:
-            groups = [
-                g["logGroupName"]
-                for g in logs.describe_log_groups().get("logGroups", [])
-            ]
+            try:
+                groups = [
+                    g["logGroupName"]
+                    for g in logs.describe_log_groups().get("logGroups", [])
+                ]
+            except ClientError as e:
+                return f"ERROR: Could not list CloudWatch log groups: {e}"
             return json.dumps({"log_groups": groups}, indent=2)
 
         try:
             streams = logs.describe_log_streams(
-                logGroupName=log_group,
+                logGroupName=str(log_group),
                 orderBy="LastEventTime",
                 descending=True,
                 limit=3,
             ).get("logStreams", [])
+
+            events_out = []
+            for s in streams:
+                ev = logs.get_log_events(
+                    logGroupName=str(log_group),
+                    logStreamName=s["logStreamName"],
+                    limit=limit_int,
+                    startFromHead=False,
+                ).get("events", [])
+                for item in ev:
+                    events_out.append(
+                        {"stream": s["logStreamName"], "message": item["message"].strip()}
+                    )
         except ClientError as e:
             return f"ERROR: Could not read log group '{log_group}': {e}"
 
-        events_out = []
-        for s in streams:
-            ev = logs.get_log_events(
-                logGroupName=log_group,
-                logStreamName=s["logStreamName"],
-                limit=limit,
-                startFromHead=False,
-            ).get("events", [])
-            for item in ev:
-                events_out.append(
-                    {"stream": s["logStreamName"], "message": item["message"].strip()}
-                )
         return json.dumps({"log_group": log_group, "events": events_out}, indent=2)
 
     def _call_ticketing(self, tool: str, args: dict[str, Any]) -> str:
@@ -256,10 +269,14 @@ class PaymentSystemEnvironment(
                     params = {"status": args["status"]} if args.get("status") else None
                     resp = client.get("/tickets", params=params)
                 elif tool == "get_ticket":
-                    tid = args.get("ticket_id", "")
+                    tid = str(args.get("ticket_id") or "").strip()
+                    if not tid:
+                        return "ERROR: 'ticket_id' is required."
                     resp = client.get(f"/tickets/{tid}")
                 elif tool == "update_ticket":
-                    tid = args.get("ticket_id", "")
+                    tid = str(args.get("ticket_id") or "").strip()
+                    if not tid:
+                        return "ERROR: 'ticket_id' is required."
                     payload = {
                         k: args[k]
                         for k in ("status", "resolution_note")
@@ -307,11 +324,12 @@ class PaymentSystemEnvironment(
         if action.tool in {"list_tickets", "get_ticket", "update_ticket"}:
             out = self._call_ticketing(action.tool, args)
         elif action.tool == "query_logs":
-            out = self._query_logs(args.get("log_group"), int(args.get("limit", 20)))
+            out = self._query_logs(args.get("log_group"), args.get("limit", 20))
         elif action.tool == "run_aws_cli":
             out = self._run_aws_cli(str(args.get("command", "")))
         else:
-            out = f"ERROR: Unsupported tool '{action.tool}'"
+            valid = ", ".join(spec["tool"] for spec in TOOL_SPECS)
+            out = f"ERROR: Unsupported tool '{action.tool}'. Choose one of: {valid}."
 
         if remaining == 0:
             self._done = True

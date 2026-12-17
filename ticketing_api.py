@@ -7,7 +7,7 @@ can auto-open alerts and SRE agents can triage and update tickets via HTTP.
 from datetime import datetime, timezone
 import os
 import sqlite3
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -54,7 +54,7 @@ class TicketCreate(BaseModel):
 
 
 class TicketUpdate(BaseModel):
-    status: Optional[str] = None
+    status: Optional[Literal["OPEN", "IN_PROGRESS", "RESOLVED"]] = None
     resolution_note: Optional[str] = None
 
 

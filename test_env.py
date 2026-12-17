@@ -98,7 +98,7 @@ def main() -> None:
                 )
                 assert s2.reward is None
 
-                # Host file reads should be blocked
+                # Edge-case guards: host paths, unknown tools, null limits, empty ticket_id, region drift
                 s3 = client.step(
                     {
                         "tool": "run_aws_cli",
@@ -108,6 +108,30 @@ def main() -> None:
                     }
                 )
                 assert "not permitted" in s3.observation["message"]
+
+                s_abs = client.step(
+                    {
+                        "tool": "run_aws_cli",
+                        "args": {"command": "lambda invoke --function-name process-payment /tmp/escape.json"},
+                    }
+                )
+                assert "not permitted" in s_abs.observation["message"]
+
+                s_unknown = client.step({"tool": "bash", "args": {"command": "ls"}})
+                assert s_unknown.done is False and "Unsupported tool" in s_unknown.observation["message"]
+
+                s_null_limit = client.step(
+                    {"tool": "query_logs", "args": {"log_group": "/aws/lambda/process-payment", "limit": None}}
+                )
+                assert s_null_limit.done is False and "ResourceNotFoundException" in s_null_limit.observation["message"]
+
+                s_empty_tid = client.step({"tool": "get_ticket", "args": {"ticket_id": ""}})
+                assert "required" in s_empty_tid.observation["message"]
+
+                s_region = client.step(
+                    {"tool": "run_aws_cli", "args": {"command": "dynamodb list-tables --region us-west-2"}}
+                )
+                assert "payments-ledger" in s_region.observation["message"]
 
                 sub_hack = client.step({"tool": "submit", "args": {"root_cause": "hacked"}})
                 print(f"[Episode A - Reward Hack] done={sub_hack.done}, reward={sub_hack.reward}")

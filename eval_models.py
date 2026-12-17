@@ -161,6 +161,7 @@ def run_single_episode(
     ]
 
     trajectory: list[dict[str, Any]] = []
+    env_steps = 0
     final_reward = 0.0
     final_reason = "Did not complete"
 
@@ -179,7 +180,7 @@ def run_single_episode(
             print(f"  [Step {step_idx}] Invalid JSON action from model; prompting retry.")
             trajectory.append(
                 {
-                    "step": step_idx,
+                    "turn": step_idx,
                     "raw_reply": raw_reply[:600],
                     "parsed_action": None,
                     "observation": "Format error",
@@ -201,7 +202,25 @@ def run_single_episode(
         tool_args = action["args"]
         print(f"  [Step {step_idx}] {tool_name}({json.dumps(tool_args)})")
 
-        step_res = env_client.step(action)
+        try:
+            step_res = env_client.step(action)
+        except Exception as e:
+            err_msg = f"Environment step error: {e}"
+            print(f"           -> {err_msg}")
+            trajectory.append(
+                {
+                    "turn": step_idx,
+                    "action": action,
+                    "observation": err_msg,
+                    "done": False,
+                    "reward": None,
+                }
+            )
+            messages.append({"role": "assistant", "content": json.dumps(action)})
+            messages.append({"role": "user", "content": err_msg})
+            continue
+
+        env_steps += 1
         obs = step_res.observation
         obs_msg = obs.get("message", str(obs))
         preview = obs_msg.replace("\n", " ")[:140]
@@ -209,7 +228,8 @@ def run_single_episode(
 
         trajectory.append(
             {
-                "step": step_idx,
+                "turn": step_idx,
+                "env_step": env_steps,
                 "action": action,
                 "observation": obs_msg[:2000],
                 "done": step_res.done,
@@ -233,6 +253,7 @@ def run_single_episode(
         "reward": final_reward,
         "passed": final_reward == 1.0,
         "steps_used": len(trajectory),
+        "env_steps": env_steps,
         "elapsed_s": elapsed,
         "final_reason": final_reason,
         "trajectory": trajectory,
