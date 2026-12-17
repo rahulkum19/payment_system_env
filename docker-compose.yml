@@ -1,0 +1,12 @@
+services:
+  localstack:
+    image: localstack/localstack:4.4.0
+    container_name: payment_env_localstack
+    ports:
+      - "127.0.0.1:4566:4566"            # Unified local AWS endpoint (http://localhost:4566)
+      - "127.0.0.1:4510-4559:4510-4559"  # Ports used internally for LocalStack services
+    environment:
+      - SERVICES=lambda,dynamodb,logs,iam,sts
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"  # Lets LocalStack spin up real Python Lambda containers
